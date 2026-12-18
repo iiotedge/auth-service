@@ -13,7 +13,8 @@ import javax.sql.DataSource;
  * service - without a lock, every replica runs TokenCleanupService's sweep
  * independently at the same moment, redundant DB load that scales with
  * instance count. ShedLock's JDBC provider stores the lock as a row in the
- * existing Postgres DB (see schema.sql for the shedlock table) - no new
+ * existing Postgres DB (the shedlock table comes from the Flyway migrations
+ * in db/migration) - no new
  * infrastructure, and it fails safe: if a lock can't be acquired, the
  * scheduled method is simply skipped on that instance, never blocked.
  */

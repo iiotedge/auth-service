@@ -1,9 +1,11 @@
 package com.iotmining.services.auth.repository;
 
 import com.iotmining.services.auth.entity.User;
+import jakarta.persistence.LockModeType;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
@@ -43,6 +45,19 @@ public interface UserRepository extends JpaRepository<User, UUID> {
     Optional<User> findByUsernameOrEmail(@Param("input") String input);
 
     List<User> findByTenantId(UUID tenantId);
+
+    /**
+     * Locks the row until the transaction ends. Changes to a user's sessions
+     * run one at a time this way. Returns the User already loaded in the
+     * current request, if there is one, without reading it again.
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("SELECT u FROM User u WHERE u.userId = :userId")
+    Optional<User> findByIdForUpdate(@Param("userId") UUID userId);
+
+    /** Reads the database even if the User is already loaded in the current request. */
+    @Query("SELECT u.password FROM User u WHERE u.userId = :userId AND u.isAccountActive = true")
+    Optional<String> findPasswordOfActiveUser(@Param("userId") UUID userId);
 
 }
 

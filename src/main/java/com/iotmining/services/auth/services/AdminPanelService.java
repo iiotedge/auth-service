@@ -11,6 +11,7 @@ import jakarta.persistence.EntityNotFoundException;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -27,6 +28,7 @@ public class AdminPanelService {
     private final UserLoginDataRepository userLoginDataRepository;
     private final UserRepository userRepository;
     private final RestTemplate restTemplate;
+    private final ApplicationEventPublisher events;
 
     @Value("${tenant.service.url}")
     private String tmsServiceUrl; // e.g. http://localhost:8082/api/v1/tenants
@@ -34,10 +36,12 @@ public class AdminPanelService {
 
     public AdminPanelService(UserLoginDataRepository userLoginDataRepository,
                              UserRepository userRepository,
-                             RestTemplate restTemplate) {
+                             RestTemplate restTemplate,
+                             ApplicationEventPublisher events) {
         this.userLoginDataRepository = userLoginDataRepository;
         this.userRepository = userRepository;
         this.restTemplate = restTemplate;
+        this.events = events;
     }
 
     public Map<String, Object> revokeUserAccess(UUID userId, Boolean status) {
@@ -45,6 +49,10 @@ public class AdminPanelService {
                 .orElseThrow(() -> new EntityNotFoundException("User not found"));
 
         userRepository.updateUserStatus(userId, status);
+        if (Boolean.FALSE.equals(status)) {
+            // A disabled account keeps no push registrations on any phone.
+            events.publishEvent(MobileSessionsEnded.onAllDevices(userId));
+        }
         userLoginDataRepository.delete(user);
         return getTuplesWithPagination(0, 10);
     }

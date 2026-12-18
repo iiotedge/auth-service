@@ -68,11 +68,6 @@ decision only the team can make.
       this repo's own source confirms what it actually captures for auth
       events specifically - worth confirming with whoever owns that
       starter rather than assuming coverage.
-- [ ] Verify the reverse proxy/API gateway actually strips or overwrites
-      client-supplied `X-Forwarded-For` before it reaches this service.
-      Both `RateLimitAspect` and the refresh-token IP-pinning check
-      (`AuthenticationController.resolveClientIp`) trust that header - if
-      the edge doesn't sanitize it, both are spoofable.
 
 ## Security
 

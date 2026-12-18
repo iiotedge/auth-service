@@ -24,6 +24,7 @@ import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseCookie;
@@ -40,6 +41,7 @@ import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -58,10 +60,20 @@ public class AuthenticationController {
     private final UserService userService;
     private final RefreshTokenService refreshTokenService;
 
+    /**
+     * Answers login, MFA verification, refresh and logout for the mobile
+     * app. Everything else in this class is for browsers and does not need it.
+     */
+    @Autowired
+    private MobileAuthHandler mobileAuthHandler;
+
     @RateLimited
     @PostMapping("/login")
     public ResponseEntity<Map<String, Object>> login(@Valid @RequestBody UserCredentialDTO credentials,
                                                        HttpServletRequest request) {
+        if (MobileAuthHandler.isMobile(request)) {
+            return mobileAuthHandler.login(credentials, request);
+        }
         return finalizeAuthResult(userService.verify(credentials), request);
     }
 
@@ -73,6 +85,9 @@ public class AuthenticationController {
     @PostMapping("/mfa/verify")
     public ResponseEntity<Map<String, Object>> verifyMfa(@Valid @RequestBody MfaVerifyRequest request,
                                                            HttpServletRequest httpRequest) {
+        if (MobileAuthHandler.isMobile(httpRequest)) {
+            return mobileAuthHandler.verifyMfa(request, httpRequest);
+        }
         return finalizeAuthResult(userService.verifyMfa(request), httpRequest);
     }
 
@@ -109,7 +124,11 @@ public class AuthenticationController {
     @PostMapping("/refresh")
     public ResponseEntity<Map<String, Object>> refresh(
             @CookieValue(name = REFRESH_COOKIE_NAME, required = false) String refreshTokenCookie,
-            HttpServletRequest request) {
+            HttpServletRequest request) throws IOException {
+
+        if (MobileAuthHandler.isMobile(request)) {
+            return mobileAuthHandler.refresh(request);
+        }
 
         if (refreshTokenCookie == null || refreshTokenCookie.isBlank()) {
             return ResponseEntity.badRequest()
@@ -160,7 +179,12 @@ public class AuthenticationController {
 
     @PostMapping("/logout")
     public ResponseEntity<Map<String, Object>> logout(
-            @CookieValue(name = REFRESH_COOKIE_NAME, required = false) String refreshTokenCookie) {
+            @CookieValue(name = REFRESH_COOKIE_NAME, required = false) String refreshTokenCookie,
+            HttpServletRequest request) throws IOException {
+        if (MobileAuthHandler.isMobile(request)) {
+            return mobileAuthHandler.logout(request);
+        }
+
         if (refreshTokenCookie != null && !refreshTokenCookie.isBlank()) {
             refreshTokenService.deleteByToken(refreshTokenCookie);
         }
@@ -304,7 +328,7 @@ public class AuthenticationController {
                 .build();
     }
 
-    private String resolveClientIp(HttpServletRequest request) {
+    static String resolveClientIp(HttpServletRequest request) {
         String forwardedFor = request.getHeader("X-Forwarded-For");
         if (forwardedFor != null && !forwardedFor.isBlank()) {
             return forwardedFor.split(",")[0].trim();

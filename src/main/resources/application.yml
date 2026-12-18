@@ -5,14 +5,20 @@ spring:
     name: IoTMining-Auth-Service
   profiles:
     active: ${SPRING_PROFILES_ACTIVE:dev}
-  # Runs schema.sql (ShedLock's lock table - not a JPA entity, so
-  # ddl-auto never creates it) on every boot; defer-datasource-initialization
-  # ensures Hibernate's own entity tables are created first.
-  sql:
-    init:
-      mode: always
+  # The schema comes only from Flyway (src/main/resources/db/migration);
+  # Hibernate checks the entities against it and never changes it.
+  # The database is shared with other services: auth keeps its own history
+  # table, and baseline-version 0 makes Flyway apply every migration, also on
+  # a database that already holds other services' tables.
+  flyway:
+    enabled: true
+    table: auth_schema_history
+    baseline-on-migrate: true
+    baseline-version: 0
+    baseline-description: "before auth migrations"
   jpa:
-    defer-datasource-initialization: true
+    hibernate:
+      ddl-auto: validate
 server:
   port: 8051
 
@@ -59,3 +65,16 @@ iiotedge:
 app:
   jwt:
     refreshExpirationMs: 604800000
+  # Sessions of the mobile app (see MobileSessionService)
+  mobile-session:
+    refresh-ttl-ms: ${MOBILE_REFRESH_TTL_MS:2592000000}   # 30 days, counted from the last refresh
+    refresh-grace-ms: ${MOBILE_REFRESH_GRACE_MS:30000}    # parallel requests with one token
+    max-devices: ${MOBILE_MAX_DEVICES:10}                 # per user
+    refresh-limit-per-session: ${MOBILE_REFRESH_LIMIT_PER_SESSION:10}     # requests per minute
+    unknown-token-limit-per-ip: ${MOBILE_UNKNOWN_TOKEN_LIMIT_PER_IP:300}  # requests per minute
+  # Push registrations of phones whose session ended, removed in notification-service
+  # (notification.service.url); see PushRegistrationCleanup
+  push-cleanup:
+    enabled: ${PUSH_CLEANUP_ENABLED:true}
+    max-attempts: ${PUSH_CLEANUP_MAX_ATTEMPTS:3}
+    backoff-ms: ${PUSH_CLEANUP_BACKOFF_MS:2000}   # before the 2nd attempt; four times as long before each further one

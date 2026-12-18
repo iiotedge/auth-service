@@ -16,10 +16,56 @@ import java.util.UUID;
 
 @Repository
 public interface RefreshTokenRepository extends JpaRepository<RefreshToken, Long> {
-    Optional<RefreshToken> findByToken(String token);
+
+    // Browser and mobile sessions share this table but never see each other's
+    // rows: methods with "Mobile" in their name touch only mobile rows,
+    // findByToken and deleteByUser only browser rows.
+
+    @Query("SELECT r FROM refreshtoken r WHERE r.token = :token AND r.clientType IS NULL")
+    Optional<RefreshToken> findByToken(@Param("token") String token);
+
+    /** Ends the user's browser sessions; {@link #deleteMobileByUser} is the counterpart for mobile ones. */
+    @Modifying
+    @Query("DELETE FROM refreshtoken r WHERE r.user = :user AND r.clientType IS NULL")
+    void deleteByUser(@Param("user") User user);
+
+    @Query("SELECT r FROM refreshtoken r WHERE r.token = :tokenHash AND r.clientType = 'mobile'")
+    Optional<RefreshToken> findMobileByTokenHash(@Param("tokenHash") String tokenHash);
+
+    @Query("SELECT r.user.userId FROM refreshtoken r WHERE r.token = :tokenHash AND r.clientType = 'mobile'")
+    Optional<UUID> findMobileUserIdByTokenHash(@Param("tokenHash") String tokenHash);
+
+    @Query("SELECT r.familyId FROM refreshtoken r WHERE r.token = :tokenHash AND r.clientType = 'mobile'")
+    Optional<UUID> findMobileFamilyIdByTokenHash(@Param("tokenHash") String tokenHash);
+
+    // User and device are redundant but let the query use the (user_id, client_type, device_id) index.
+    @Query("SELECT r FROM refreshtoken r WHERE r.user = :user AND r.clientType = 'mobile' "
+            + "AND r.deviceId = :deviceId AND r.parentId = :parentId")
+    List<RefreshToken> findMobileByParentId(@Param("user") User user, @Param("deviceId") String deviceId,
+                                            @Param("parentId") Long parentId);
+
+    /** The device that has gone longest without a login or refresh comes first. */
+    @Query("SELECT r.deviceId FROM refreshtoken r WHERE r.user = :user AND r.clientType = 'mobile' "
+            + "GROUP BY r.deviceId ORDER BY MAX(r.expiryDate), MAX(r.id)")
+    List<String> findMobileDeviceIdsByLastUse(@Param("user") User user);
+
+    /** Whether the device has a mobile session of the user. */
+    @Query("SELECT COUNT(r) > 0 FROM refreshtoken r WHERE r.user.userId = :userId AND r.clientType = 'mobile' "
+            + "AND r.deviceId = :deviceId")
+    boolean existsMobileByUserIdAndDeviceId(@Param("userId") UUID userId, @Param("deviceId") String deviceId);
 
     @Modifying
-    void deleteByUser(User user);
+    @Query("DELETE FROM refreshtoken r WHERE r.user = :user AND r.clientType = 'mobile'")
+    void deleteMobileByUser(@Param("user") User user);
+
+    @Modifying
+    @Query("DELETE FROM refreshtoken r WHERE r.user = :user AND r.clientType = 'mobile' AND r.deviceId = :deviceId")
+    void deleteMobileByUserAndDeviceId(@Param("user") User user, @Param("deviceId") String deviceId);
+
+    // The user is redundant but lets the delete use the (user_id, client_type, device_id) index.
+    @Modifying
+    @Query("DELETE FROM refreshtoken r WHERE r.user = :user AND r.clientType = 'mobile' AND r.familyId = :familyId")
+    void deleteMobileFamily(@Param("user") User user, @Param("familyId") UUID familyId);
 
     /** Reuse-detection response: revokes every still-open token in a family, not just the one presented. */
     @Modifying

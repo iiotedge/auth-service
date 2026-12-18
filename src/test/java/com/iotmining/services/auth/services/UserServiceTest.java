@@ -20,6 +20,7 @@ import com.iotmining.services.auth.repository.UserRepository;
 import com.iotmining.services.auth.security.UserPrincipal;
 import com.iotmining.services.auth.support.TestDataFactory;
 import com.iotmining.services.auth.util.JwtTokenProvider;
+import io.jsonwebtoken.Claims;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -31,6 +32,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
 import org.springframework.http.HttpEntity;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.authentication.AuthenticationManager;
@@ -41,6 +43,8 @@ import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestTemplate;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -63,6 +67,8 @@ import static org.mockito.Mockito.when;
 class UserServiceTest {
 
     private static final String TENANT_SERVICE_URL = "http://tms/api/v1/tenants";
+    /** Internal service tokens live five minutes (internal JWT contract). */
+    private static final Duration INTERNAL_TOKEN_MAX_LIFETIME = Duration.ofMinutes(5);
 
     @Mock private AuthenticationManager authenticationManager;
     @Mock private UserLoginDataService userLoginDataService;
@@ -376,6 +382,30 @@ class UserServiceTest {
             assertThat((String) response.get("message")).contains("rolled back");
             verify(restTemplate).exchange(eq(TENANT_SERVICE_URL + "/internal/" + tenantId),
                     eq(HttpMethod.DELETE), any(HttpEntity.class), eq(Void.class));
+        }
+
+        @Test
+        @DisplayName("sends tenant-management internal tokens that carry iat and exp and live at most five minutes")
+        void tenantServiceTokensAreShortLived() throws Exception {
+            stubValidOtpSession();
+            UUID tenantId = UUID.randomUUID();
+            stubTenantCreation(tenantId);
+            when(passwordEncoder.encode(anyString())).thenReturn("ENCODED_PASSWORD");
+            when(roleRepository.findByName("ROLE_USER")).thenReturn(Optional.of(new Role("ROLE_USER")));
+            when(userRepository.save(any(User.class))).thenThrow(new RuntimeException("constraint violation"));
+
+            userService.verifyOtp(verifyRequest("123456"));
+
+            @SuppressWarnings({"unchecked", "rawtypes"})
+            ArgumentCaptor<HttpEntity<?>> create = ArgumentCaptor.forClass((Class) HttpEntity.class);
+            verify(restTemplate).postForEntity(eq(TENANT_SERVICE_URL), create.capture(), eq(CreateTenantResponse.class));
+            @SuppressWarnings({"unchecked", "rawtypes"})
+            ArgumentCaptor<HttpEntity<?>> rollback = ArgumentCaptor.forClass((Class) HttpEntity.class);
+            verify(restTemplate).exchange(eq(TENANT_SERVICE_URL + "/internal/" + tenantId),
+                    eq(HttpMethod.DELETE), rollback.capture(), eq(Void.class));
+
+            assertShortLivedInternalToken(authorization(create.getValue()), "tenant-management-service");
+            assertShortLivedInternalToken(authorization(rollback.getValue()), "tenant-management-service");
         }
 
         private OtpVerifyRequest verifyRequest(String otp) {
@@ -949,6 +979,83 @@ class UserServiceTest {
         dto.setOtp(otp);
         dto.setNewPassword(newPassword);
         return dto;
+    }
+
+    // ==============================================================================
+    // INTERNAL TOKEN FOR OTP DELIVERY
+    // ==============================================================================
+    @Nested
+    @DisplayName("internal token for OTP delivery")
+    class OtpDeliveryToken {
+
+        @Test
+        @DisplayName("carries iat and exp and lives at most five minutes (Feign send)")
+        void feignSendTokenIsShortLived() {
+            RegisterDTO request = TestDataFactory.validRegistration();
+            when(userRepository.existsByUsername(request.getUsername())).thenReturn(false);
+            when(otpStore.generateCode()).thenReturn("123456");
+            when(redis.opsForValue()).thenReturn(valueOps);
+            stubNotificationDelivery(true);
+
+            userService.registerInit(request);
+
+            assertShortLivedInternalToken(feignAuthorization(), "notification-service");
+        }
+
+        @Test
+        @DisplayName("sends the same short-lived token when the fallback send is used")
+        void fallbackSendTokenIsShortLived() {
+            User user = TestDataFactory.user("john.doe", "ROLE_USER");
+            when(userRepository.findByUsernameOrEmail(user.getEmail())).thenReturn(Optional.of(user));
+            when(otpStore.generateCode()).thenReturn("123456");
+            when(notificationClient.sendInternalPreReg(anyString(), anyString(), anyMap()))
+                    .thenThrow(new RuntimeException("feign down"));
+            when(restTemplate.postForEntity(anyString(), any(), eq(String.class)))
+                    .thenReturn(ResponseEntity.ok("{}"));
+
+            userService.initiatePasswordReset(resetInit(user.getEmail()));
+
+            @SuppressWarnings({"unchecked", "rawtypes"})
+            ArgumentCaptor<HttpEntity<?>> sent = ArgumentCaptor.forClass((Class) HttpEntity.class);
+            verify(restTemplate).postForEntity(eq("http://notification:8087/api/notifications/internal/send"),
+                    sent.capture(), eq(String.class));
+            String fallbackAuthorization = authorization(sent.getValue());
+            assertShortLivedInternalToken(fallbackAuthorization, "notification-service");
+            assertThat(fallbackAuthorization).isEqualTo(feignAuthorization());
+        }
+
+        private String feignAuthorization() {
+            ArgumentCaptor<String> bearer = ArgumentCaptor.forClass(String.class);
+            verify(notificationClient).sendInternalPreReg(bearer.capture(), anyString(), anyMap());
+            return bearer.getValue();
+        }
+    }
+
+    private static String authorization(HttpEntity<?> entity) {
+        return entity.getHeaders().getFirst(HttpHeaders.AUTHORIZATION);
+    }
+
+    /**
+     * Checks what receivers of an internal token rely on: {@code iat} and {@code exp}
+     * are present, the token lives at most five minutes, and scope, audience and
+     * issuer are those of an internal token.
+     */
+    private static void assertShortLivedInternalToken(String authorization, String audience) {
+        assertThat(authorization).startsWith("Bearer ");
+        Claims claims = JwtTokenProvider.extractAllClaims(authorization.substring("Bearer ".length()));
+
+        assertThat(claims.getIssuedAt()).as("iat").isNotNull();
+        assertThat(claims.getExpiration()).as("exp").isNotNull();
+        Duration lifetime = Duration.between(claims.getIssuedAt().toInstant(), claims.getExpiration().toInstant());
+        assertThat(lifetime).as("exp - iat").isPositive().isLessThanOrEqualTo(INTERNAL_TOKEN_MAX_LIFETIME);
+        Instant now = Instant.now();
+        assertThat(claims.getExpiration().toInstant()).as("exp")
+                .isAfter(now)
+                .isBeforeOrEqualTo(now.plus(INTERNAL_TOKEN_MAX_LIFETIME));
+
+        assertThat(claims.get("scope")).isEqualTo("internal");
+        assertThat(claims.getAudience()).containsExactly(audience);
+        assertThat(claims.getIssuer()).isEqualTo("auth-service");
     }
 
     // ==============================================================================

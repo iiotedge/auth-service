@@ -20,13 +20,17 @@ open, and [`TODO.md`](TODO.md) for the reasoning behind each open item.
   persisted. A failed user-save after the tenant call succeeds triggers
   a compensating rollback of the tenant.
 - **Refresh-token rotation with reuse detection** — opaque, server-side
-  tokens, one live session per user. Every token issued from one login
+  tokens, one live browser session per user. Every token issued from one login
   shares a `familyId`; rotating marks the old token revoked (kept, not
   deleted, until it expires) rather than deleting it outright, and issues
   a new token in the same family. Presenting an already-revoked token -
   the signature of a stolen-and-replayed token - or a mismatched IP
   revokes the *entire* family and forces a full re-login, not just the
   one token.
+- **Mobile sessions** — with the header `X-Client: mobile`, the same
+  endpoints carry the refresh token in the body instead of the cookie,
+  one session per device next to the browser session. See
+  [Mobile mode](#mobile-mode).
 - **Password reset** — `POST /password-reset/init` always returns the
   same generic response whether or not the identifier matches a real
   account (no enumeration signal), and only emails/texts an OTP for a
@@ -45,7 +49,9 @@ open, and [`TODO.md`](TODO.md) for the reasoning behind each open item.
   rejected. Resets on the next successful login.
 - **Rate limiting** — a Redis sliding-window limiter (`@RateLimited`) on
   `/login`, `/register`, `/register/verify`, and `/otp/resend`, keyed by
-  client IP.
+  client IP. Its `429` carries `Retry-After` in whole seconds. Mobile
+  refreshes have their own limits: per session, and per connection address
+  for tokens that are not known.
 - **OTP attempt limiting** — capped at `otp.max.attempts` (default 5)
   wrong guesses per registration attempt before the OTP must be
   re-requested; resend itself is separately capped at
@@ -124,6 +130,80 @@ All routes are under `/api/v1/auth`.
 | POST | `/super-admin/revokeUser` | `ROLE_SUPER_ADMIN` | Deactivates a user and clears their login data |
 | GET | `/super-admin/tenant-companies-users-details` | `ROLE_SUPER_ADMIN` | Enriched tenant → company → user tree |
 
+### Mobile mode
+
+`X-Client: mobile` (any letter case) switches `/login`, `/mfa/verify`,
+`/refresh` and `/logout` to mobile mode. The second header,
+`X-Device-Id`, is a UUID that the app creates once and keeps. The refresh
+cookie is neither read nor set, and every answer has
+`Cache-Control: no-store`, errors included. Errors are
+`{statusCode, message}`:
+
+- over the shared limit of `/login` and `/mfa/verify`: `429` with
+  `Retry-After` (whole seconds until the window has room);
+- a body that fails validation: `400`, the message names each field;
+- a body that is missing or not JSON: `400`; another content type: `415`;
+  another method: `405`;
+- anything unexpected: `500`.
+
+| Call | Answer |
+|---|---|
+| `/login`, `/mfa/verify` | As for browsers, plus `data.refreshToken` and `data.refreshExpiresAt` (epoch ms). Without a valid `X-Device-Id` the login succeeds without these two |
+| `/refresh` with `{"refreshToken": "…"}` | `200 {accessToken, refreshToken, refreshExpiresAt}` |
+| | `400 {statusCode, message}` - no token in the body, or no valid `X-Device-Id` |
+| | `401 {statusCode, message}` - log in again |
+| | `429 {statusCode, message}` with `Retry-After` (seconds) - nothing has changed, the same token can be sent again later |
+| `/logout` with `{"refreshToken": "…"}` | Always `200 {message}`; ends the session of the token |
+
+- Every refresh returns a new refresh token. If no response arrives,
+  repeat the request with the same token: this works for 24 hours after
+  its first use (30 seconds for a super admin), as long as none of the
+  tokens it returned was used, and at most 50 times.
+- Parallel refreshes with one token each get a token of their own. The
+  first of these that is used stays valid, the others do not.
+- A token that is used outside these rules, or with another device id,
+  ends the session.
+- Limits: 10 refreshes per minute and session, counted for every token of
+  the session. Only a refresh that would return a new token waits for
+  the limit (`429`); a refresh that ends the session is answered at once.
+  Unknown tokens: 300 per minute and connection address. The address is
+  the one the connection comes from, never a header; behind the gateway
+  all of them share one budget.
+- A session ends 30 days after the last refresh, or with a refresh while
+  the account is disabled. A user can have 10 devices; one more replaces
+  the device used least recently.
+- A login replaces only the session of the same device, or the browser
+  session when it comes from a browser. A password reset or change ends
+  all of them.
+- Access tokens of a mobile session have two more claims: `client`
+  (`mobile`) and `did` (the device id).
+- When the session of a phone ends (logout, a token used outside the
+  rules or from another device, or the device limit), the push
+  registration of that phone is removed in notification-service. A
+  password reset or change and a disabled account remove those of all
+  the user's phones. This runs in the background after the answer is
+  committed, is tried up to three times, and never changes an answer.
+  Every attempt sends `registeredBefore` (epoch milliseconds): the
+  instant the change was committed, the same in every retry, so a phone
+  that registers again after that keeps its registration.
+  `auth_push_cleanup_total{scope,result}` counts it: `scope` is `device`
+  or `user`; `result` is `removed`, `skipped` (the phone signed in again
+  first), `rejected` (refused, not repeated), `failed` (no success after
+  the last attempt) or `dropped` (too many waiting, or shutting down).
+- `auth_mobile_refresh_total{result}` counts refreshes by result: `ok`,
+  `grace` (repeated within 30 seconds), `recovered` (repeated later),
+  `limited` (would have returned a token, over the limit),
+  `superseded`, `replay`, `device_mismatch`, `expired`, `unknown`,
+  `disabled`.
+- A refresh does not depend on Redis.
+  `auth_mobile_refresh_limiter_unavailable_total` counts those answered
+  while Redis could not be reached.
+
+**Going back to a version without mobile mode:** stop this version, run
+`DELETE FROM refreshtoken WHERE client_type = 'mobile';`, then start the
+previous one. Phones have to log in again; browser sessions continue. The
+additional columns can stay.
+
 ```bash
 curl -X POST http://localhost:8051/api/v1/auth/login \
   -H "Content-Type: application/json" \
@@ -141,13 +221,21 @@ in the response body with the same value mirrored as the HTTP status.
 | `jwt.secret` | *(required, no fallback in prod)* | Base64 HMAC-SHA key |
 | `app.jwt.expiration-min` / `app.jwt.admin-expiration-min` | 30 / 1440 | Access token TTL (minutes) |
 | `app.jwt.refreshExpirationMs` | 604800000 (7 days) | Refresh token TTL |
-| `admin.seed.email` / `admin.seed.password` | *(email has a default; password required, no fallback in prod)* | Initial super-admin seed account |
+| `app.mobile-session.refresh-ttl-ms` (`MOBILE_REFRESH_TTL_MS`) | 2592000000 (30 days) | Lifetime of a mobile session without a refresh |
+| `app.mobile-session.refresh-grace-ms` (`MOBILE_REFRESH_GRACE_MS`) | 30000 | How long parallel refreshes with one token each get a token of their own |
+| `app.mobile-session.max-devices` (`MOBILE_MAX_DEVICES`) | 10 | Mobile devices per user |
+| `app.mobile-session.refresh-limit-per-session` (`MOBILE_REFRESH_LIMIT_PER_SESSION`) | 10 | Mobile refreshes per minute and session |
+| `app.mobile-session.unknown-token-limit-per-ip` (`MOBILE_UNKNOWN_TOKEN_LIMIT_PER_IP`) | 300 | Mobile refreshes with an unknown token per minute and connection address (behind the gateway: in total) |
+| `app.push-cleanup.enabled` (`PUSH_CLEANUP_ENABLED`) | true | Remove push registrations in notification-service when mobile sessions end |
+| `app.push-cleanup.max-attempts` (`PUSH_CLEANUP_MAX_ATTEMPTS`) | 3 | Attempts per removal |
+| `app.push-cleanup.backoff-ms` (`PUSH_CLEANUP_BACKOFF_MS`) | 2000 | Pause before the second attempt; four times as long before each further one |
+| `admin.seed.email` / `admin.seed.password` (`SUPER_ADMIN_EMAIL` / `SUPER_ADMIN_PASSWORD`) | *(none)* | Initial super-admin seed account. Created only when both are set, the password has at least 16 characters, and the account does not exist yet; otherwise skipped with a warning |
 | `account.lockout.max-attempts` / `.duration-minutes` | 5 / 15 | Brute-force lockout |
 | `otp.max.attempts` | 5 | Wrong-guess cap per OTP |
 | `otp.resend.max.per.hour` | 3 | Resend budget per prospect |
 | `rate.limit.max-requests` / `.time-window` | 10 / 1 (minute) | Sliding-window limiter |
 | `cors.allowed-origins` | profile-specific | CSV of allowed origins |
-| `tenant.service.url` / `notification.service.url` | - | Downstream service URLs |
+| `tenant.service.url` / `notification.service.url` (`TMS_SERVICE_URL` / `NOTIFICATION_SERVICE_URL`) | - | Downstream service URLs; notification-service is called directly, not through the gateway |
 | `spring.data.redis.host/port/password/ssl.enabled/timeout` | - | Redis connection (read by a custom `RedisConfig`/`LettuceConnectionFactory`, not Boot's `RedisAutoConfiguration`, so it needs its own `RedisTemplate` with JSON value serialization for `OtpStore`) |
 | `app.cleanup.token-interval` | 300000 (5 min, ms) | How often the token-cleanup sweep runs |
 | `app.cleanup.batch-size` | 500 | Rows deleted per batch in the sweep (capped at 20 batches/run) |
@@ -193,6 +281,13 @@ Every `mvn verify` runs the full quality pipeline. A failure in any gate fails t
 ```bash
 mvn test                       # tests + coverage report (target/site/jacoco/index.html)
 mvn verify                     # everything above, gates enforced
+
+# the repository-backed tests on Postgres instead of in-memory H2
+docker run -d --rm --name auth-test-db -e POSTGRES_PASSWORD=test -p 127.0.0.1:55432:5432 postgres:17
+AUTH_TEST_DATASOURCE_URL=jdbc:postgresql://127.0.0.1:55432/postgres \
+AUTH_TEST_DATASOURCE_USERNAME=postgres AUTH_TEST_DATASOURCE_PASSWORD=test \
+mvn test -Dtest='MobileSessionTest,MobileLoginPasswordCheckTest,WebSessionResponsesTest'
+docker rm -f auth-test-db
 mvn spotbugs:gui               # browse SpotBugs findings interactively
 ```
 

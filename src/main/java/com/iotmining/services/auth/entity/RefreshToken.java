@@ -18,13 +18,26 @@ import java.util.UUID;
  * {@code user} is @ManyToOne (not @OneToOne) precisely because a revoked
  * row and its successor legitimately coexist for a user until the revoked
  * one expires and TokenCleanupService sweeps it.
+ *
+ * <p>The above describes browser sessions ({@code clientType} null). Rows
+ * with {@code clientType} {@value #CLIENT_MOBILE} belong to
+ * MobileSessionService: {@code token} holds a hash, {@code deviceId} takes
+ * the place of the IP address, and ending the session deletes its rows, so
+ * {@code revoked} stays false. {@code rotatedAt} is set once the token was
+ * used, {@code parentId} names the row whose use issued it, and
+ * {@code supersededAt} is set once another token issued for the same parent
+ * took its place.</p>
  */
 @Entity(name = "refreshtoken")
+@Table(indexes = @Index(name = "idx_refreshtoken_user_client_device", columnList = "user_id, client_type, device_id"))
 @Data
 @NoArgsConstructor
 @AllArgsConstructor
 @Builder
 public class RefreshToken {
+
+    public static final String CLIENT_MOBILE = "mobile";
+
     @Id
     @GeneratedValue(strategy = GenerationType.AUTO)
     private long id;
@@ -51,4 +64,21 @@ public class RefreshToken {
 
     @Column(name = "revoked_at")
     private Instant revokedAt;
+
+    // Nullable on purpose: ddl-auto adds these columns to a table that
+    // already holds browser sessions.
+    @Column(name = "client_type", length = 16)
+    private String clientType;
+
+    @Column(name = "device_id", length = 64)
+    private String deviceId;
+
+    @Column(name = "rotated_at")
+    private Instant rotatedAt;
+
+    @Column(name = "parent_id")
+    private Long parentId;
+
+    @Column(name = "superseded_at")
+    private Instant supersededAt;
 }
