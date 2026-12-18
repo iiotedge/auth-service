@@ -29,13 +29,12 @@ public class LoginServiceInitializer {
     // Same Constant used in TMS
     private static final UUID SYSTEM_TENANT_ID = UUID.fromString("00000000-0000-0000-0000-000000000000");
 
-    // No literal default for the password - a bootstrap credential that
-    // ships as a source-code (or even a committed application.yml)
-    // default is a real, standing credential leak the moment this repo
-    // is pushed anywhere. Email has a default since a username/email on
-    // its own isn't a secret; the password must be supplied per
-    // environment (e.g. via SUPER_ADMIN_PASSWORD) or seeding is skipped.
-    @Value("${admin.seed.email:santoshgndp@gmail.com}")
+    static final int MIN_SEED_PASSWORD_LENGTH = 16;
+
+    // Both values are supplied per environment (SUPER_ADMIN_EMAIL and
+    // SUPER_ADMIN_PASSWORD in the dev and prod profiles) and have no
+    // default here. Seeding is skipped unless both are set.
+    @Value("${admin.seed.email:}")
     private String seedAdminEmail;
 
     @Value("${admin.seed.password:}")
@@ -57,6 +56,12 @@ public class LoginServiceInitializer {
     }
 
     private void createSuperAdmin() {
+        if (seedAdminEmail == null || seedAdminEmail.isBlank()) {
+            log.warn("Auth Boot: admin.seed.email is not set - skipping Super Admin creation. "
+                    + "Set the SUPER_ADMIN_EMAIL environment variable to seed one.");
+            return;
+        }
+
         if (userRepository.existsByUsername(seedAdminEmail)) {
             log.info("Auth Boot: Super Admin already exists.");
             return;
@@ -65,6 +70,12 @@ public class LoginServiceInitializer {
         if (seedAdminPassword == null || seedAdminPassword.isBlank()) {
             log.warn("Auth Boot: admin.seed.password is not set - skipping Super Admin creation. "
                     + "Set the SUPER_ADMIN_PASSWORD environment variable to seed one.");
+            return;
+        }
+
+        if (seedAdminPassword.length() < MIN_SEED_PASSWORD_LENGTH) {
+            log.warn("Auth Boot: admin.seed.password is shorter than {} characters - skipping Super Admin creation. "
+                    + "Set SUPER_ADMIN_PASSWORD to a longer value to seed one.", MIN_SEED_PASSWORD_LENGTH);
             return;
         }
 
