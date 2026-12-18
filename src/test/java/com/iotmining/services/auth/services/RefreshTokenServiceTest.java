@@ -13,6 +13,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.time.Duration;
@@ -37,12 +38,13 @@ class RefreshTokenServiceTest {
 
     @Mock private RefreshTokenRepository refreshTokenRepository;
     @Mock private UserRepository userRepository;
+    @Mock private ApplicationEventPublisher events;
 
     private RefreshTokenService refreshTokenService;
 
     @BeforeEach
     void setUp() {
-        refreshTokenService = new RefreshTokenService(refreshTokenRepository, userRepository);
+        refreshTokenService = new RefreshTokenService(refreshTokenRepository, userRepository, events);
         ReflectionTestUtils.setField(refreshTokenService, "refreshTokenDurationMs", SEVEN_DAYS_MS);
     }
 
@@ -233,6 +235,17 @@ class RefreshTokenServiceTest {
             refreshTokenService.revokeAllForUser(user);
 
             verify(refreshTokenRepository).deleteByUser(user);
+        }
+
+        @Test
+        @DisplayName("announces that every mobile session of the user has ended")
+        void announcesEndOfAllMobileSessions() {
+            User user = TestDataFactory.user("john.doe", "ROLE_USER");
+
+            refreshTokenService.revokeAllForUser(user);
+
+            verify(refreshTokenRepository).deleteMobileByUser(user);
+            verify(events).publishEvent(MobileSessionsEnded.onAllDevices(user.getUserId()));
         }
     }
 

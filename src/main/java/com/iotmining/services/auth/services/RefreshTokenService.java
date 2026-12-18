@@ -6,6 +6,7 @@ import com.iotmining.services.auth.repository.RefreshTokenRepository;
 import com.iotmining.services.auth.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -22,20 +23,23 @@ public class RefreshTokenService {
 
     private final RefreshTokenRepository refreshTokenRepository;
     private final UserRepository userRepository;
+    private final ApplicationEventPublisher events;
 
     public Optional<RefreshToken> findByToken(String token) {
         return refreshTokenRepository.findByToken(token);
     }
 
     /**
-     * Starts a brand new token family for a fresh login - any previous
-     * session for this user is hard-deleted first (this service supports
-     * one active session per user; an explicit new login intentionally
-     * ends the old one, which is a different situation from rotation
-     * reusing a family - see rotateRefreshToken).
+     * Starts a brand new token family for a fresh browser login - any
+     * previous browser session for this user is hard-deleted first (this
+     * service supports one active browser session per user; an explicit new
+     * login intentionally ends the old one, which is a different situation
+     * from rotation reusing a family - see rotateRefreshToken). Mobile
+     * sessions are left alone, see MobileSessionService.
      */
     @Transactional
     public RefreshToken createRefreshToken(UUID userId, String ipAddress) {
+        lockSessions(userId);
         User user = userRepository.findById(userId)
                 .orElseThrow(() -> new RuntimeException("User not found with ID: " + userId));
 
@@ -88,6 +92,7 @@ public class RefreshTokenService {
      */
     @Transactional
     public RefreshToken rotateRefreshToken(RefreshToken oldToken) {
+        lockSessions(oldToken.getUser().getUserId());
         oldToken.setRevoked(true);
         oldToken.setRevokedAt(Instant.now());
         refreshTokenRepository.save(oldToken);
@@ -122,9 +127,20 @@ public class RefreshTokenService {
         refreshTokenRepository.findByToken(token).ifPresent(refreshTokenRepository::delete);
     }
 
-    /** Ends every active session for a user - used when a password reset or account compromise means every existing session must die. */
+    /** Ends every active session for a user, browser and mobile - used when a password reset or account compromise means every existing session must die. */
     @Transactional
     public void revokeAllForUser(User user) {
+        lockSessions(user.getUserId());
         refreshTokenRepository.deleteByUser(user);
+        refreshTokenRepository.deleteMobileByUser(user);
+        events.publishEvent(MobileSessionsEnded.onAllDevices(user.getUserId()));
+    }
+
+    /**
+     * Waits for other changes to the sessions of this user. Without it, a
+     * delete would miss a token that is being inserted at the same moment.
+     */
+    private void lockSessions(UUID userId) {
+        userRepository.findByIdForUpdate(userId);
     }
 }

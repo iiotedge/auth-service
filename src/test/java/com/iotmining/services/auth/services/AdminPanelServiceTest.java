@@ -12,6 +12,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.test.util.ReflectionTestUtils;
@@ -30,6 +31,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 @ExtendWith(MockitoExtension.class)
@@ -42,12 +44,14 @@ class AdminPanelServiceTest {
     private UserRepository userRepository;
     @Mock
     private RestTemplate restTemplate;
+    @Mock
+    private ApplicationEventPublisher events;
 
     private AdminPanelService service;
 
     @BeforeEach
     void setUp() {
-        service = new AdminPanelService(userLoginDataRepository, userRepository, restTemplate);
+        service = new AdminPanelService(userLoginDataRepository, userRepository, restTemplate, events);
         ReflectionTestUtils.setField(service, "tmsServiceUrl", "http://tms/api/v1/tenants");
     }
 
@@ -68,6 +72,30 @@ class AdminPanelServiceTest {
             verify(userRepository).updateUserStatus(userId, false);
             verify(userLoginDataRepository).delete(loginData);
             assertThat(result).containsKey("data");
+        }
+
+        @Test
+        @DisplayName("announces that the phones of a disabled user lose their sessions")
+        void announcesEndOfMobileSessionsWhenDisabled() {
+            UUID userId = UUID.randomUUID();
+            when(userLoginDataRepository.findById(userId)).thenReturn(Optional.of(new UserLoginData()));
+            when(userRepository.findAllUsers(any())).thenReturn(new PageImpl<>(List.of()));
+
+            service.revokeUserAccess(userId, false);
+
+            verify(events).publishEvent(MobileSessionsEnded.onAllDevices(userId));
+        }
+
+        @Test
+        @DisplayName("announces nothing when access is granted again")
+        void announcesNothingWhenEnabled() {
+            UUID userId = UUID.randomUUID();
+            when(userLoginDataRepository.findById(userId)).thenReturn(Optional.of(new UserLoginData()));
+            when(userRepository.findAllUsers(any())).thenReturn(new PageImpl<>(List.of()));
+
+            service.revokeUserAccess(userId, true);
+
+            verifyNoInteractions(events);
         }
 
         @Test

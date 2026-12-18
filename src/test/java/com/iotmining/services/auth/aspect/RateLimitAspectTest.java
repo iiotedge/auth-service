@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.data.redis.core.DefaultTypedTuple;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ZSetOperations;
 import org.springframework.mock.web.MockHttpServletRequest;
@@ -16,6 +17,11 @@ import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.web.context.request.RequestContextHolder;
 import org.springframework.web.context.request.ServletRequestAttributes;
 
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -96,6 +102,66 @@ class RateLimitAspectTest {
         verify(joinPoint, never()).proceed();
         verify(zSetOperations, never()).add(anyString(), anyString(), anyDouble());
         verify(redisTemplate, never()).expire(anyString(), anyLong(), eq(TimeUnit.MINUTES));
+    }
+
+    @Test
+    @DisplayName("tells how long until the oldest counted request leaves the window")
+    void waitUntilOldestLeaves() {
+        Instant now = useClock();
+        when(zSetOperations.count(anyString(), anyDouble(), anyDouble())).thenReturn((long) MAX_REQUESTS);
+        when(zSetOperations.rangeWithScores("rate_limit:192.0.2.10", 0, 0))
+                .thenReturn(Set.of(new DefaultTypedTuple<>("a", (double) now.minusSeconds(15).toEpochMilli())));
+
+        assertThatThrownBy(() -> aspect.rateLimit(joinPoint))
+                .isInstanceOfSatisfying(RateLimitExceededException.class, rejected ->
+                        assertThat(rejected.getRetryAfter()).contains(Duration.ofSeconds(45)));
+    }
+
+    @Test
+    @DisplayName("with more requests counted than allowed, waits for the one that keeps the window full")
+    void waitWhenOverFull() {
+        Instant now = useClock();
+        when(zSetOperations.count(anyString(), anyDouble(), anyDouble())).thenReturn((long) MAX_REQUESTS + 2);
+        when(zSetOperations.rangeWithScores("rate_limit:192.0.2.10", 2, 2))
+                .thenReturn(Set.of(new DefaultTypedTuple<>("c", (double) now.minusSeconds(50).toEpochMilli())));
+
+        assertThatThrownBy(() -> aspect.rateLimit(joinPoint))
+                .isInstanceOfSatisfying(RateLimitExceededException.class, rejected ->
+                        assertThat(rejected.getRetryAfter()).contains(Duration.ofSeconds(10)));
+    }
+
+    @Test
+    @DisplayName("waits the whole window when the counted requests cannot be read")
+    void waitUnknown() {
+        useClock();
+        when(zSetOperations.count(anyString(), anyDouble(), anyDouble())).thenReturn((long) MAX_REQUESTS);
+
+        assertThatThrownBy(() -> aspect.rateLimit(joinPoint))
+                .isInstanceOfSatisfying(RateLimitExceededException.class, rejected ->
+                        assertThat(rejected.getRetryAfter()).contains(Duration.ofMinutes(1)));
+    }
+
+    @Test
+    @DisplayName("never tells a negative wait or one longer than the window")
+    void waitBounds() {
+        Instant now = useClock();
+        when(zSetOperations.count(anyString(), anyDouble(), anyDouble())).thenReturn((long) MAX_REQUESTS);
+        when(zSetOperations.rangeWithScores("rate_limit:192.0.2.10", 0, 0))
+                .thenReturn(Set.of(new DefaultTypedTuple<>("a", (double) now.minusSeconds(90).toEpochMilli())))
+                .thenReturn(Set.of(new DefaultTypedTuple<>("b", (double) now.plusSeconds(30).toEpochMilli())));
+
+        assertThatThrownBy(() -> aspect.rateLimit(joinPoint))
+                .isInstanceOfSatisfying(RateLimitExceededException.class, rejected ->
+                        assertThat(rejected.getRetryAfter()).contains(Duration.ZERO));
+        assertThatThrownBy(() -> aspect.rateLimit(joinPoint))
+                .isInstanceOfSatisfying(RateLimitExceededException.class, rejected ->
+                        assertThat(rejected.getRetryAfter()).contains(Duration.ofMinutes(1)));
+    }
+
+    private Instant useClock() {
+        Instant now = Instant.parse("2026-12-18T10:00:00Z");
+        ReflectionTestUtils.setField(aspect, "clock", Clock.fixed(now, ZoneOffset.UTC));
+        return now;
     }
 
     @Test

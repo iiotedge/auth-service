@@ -40,6 +40,13 @@ public class JwtTokenProvider {
     private static long JWT_EXPIRATION_MIN;
     private static long JWT_EXPIRATION_ADMIN_MIN;
 
+    /**
+     * The claims a caller may add to an access token (the mobile session's
+     * client type and device id). Every other claim, the registered ones
+     * included, is set here only.
+     */
+    public static final Set<String> SESSION_CLAIMS = Set.of("client", "did");
+
     @PostConstruct
     public void init() {
         // 1. Initialize Key
@@ -78,16 +85,32 @@ public class JwtTokenProvider {
     }
 
     public static UserLoginDataDTO generateToken(UserPrincipal userDetails, List<String> roles) {
-        return createTokenInternal(userDetails.getUser(), roles);
+        return generateToken(userDetails, roles, Map.of());
+    }
+
+    /** @param sessionClaims added to the standard claims; only the names in {@link #SESSION_CLAIMS} */
+    public static UserLoginDataDTO generateToken(UserPrincipal userDetails, List<String> roles,
+                                                 Map<String, ?> sessionClaims) {
+        return createTokenInternal(userDetails.getUser(), roles, sessionClaims);
     }
 
     public static String generateAccessToken(User user) {
-        List<String> roleNames = user.getRoles().stream().map(Role::getName).collect(Collectors.toList());
-        return createTokenInternal(user, roleNames).getAccessToken();
+        return generateAccessToken(user, Map.of());
     }
 
-    private static UserLoginDataDTO createTokenInternal(User user, List<String> roles) {
-        Map<String, Object> claims = new HashMap<>();
+    /** @param sessionClaims added to the standard claims; only the names in {@link #SESSION_CLAIMS} */
+    public static String generateAccessToken(User user, Map<String, ?> sessionClaims) {
+        List<String> roleNames = user.getRoles().stream().map(Role::getName).collect(Collectors.toList());
+        return createTokenInternal(user, roleNames, sessionClaims).getAccessToken();
+    }
+
+    private static UserLoginDataDTO createTokenInternal(User user, List<String> roles, Map<String, ?> sessionClaims) {
+        Set<String> notAllowed = new TreeSet<>(sessionClaims.keySet());
+        notAllowed.removeAll(SESSION_CLAIMS);
+        if (!notAllowed.isEmpty()) {
+            throw new IllegalArgumentException("Claims a caller may not set in an access token: " + notAllowed);
+        }
+        Map<String, Object> claims = new HashMap<>(sessionClaims);
         claims.put("userId", user.getUserId());
         claims.put("role", roles);
         claims.put("username", user.getUsername());

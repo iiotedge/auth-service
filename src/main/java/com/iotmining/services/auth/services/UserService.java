@@ -87,11 +87,20 @@ public class UserService {
     private static final Duration PASSWORD_RESET_OTP_TTL = Duration.ofMinutes(15);
     // Login MFA is a synchronous flow (the user is actively waiting mid-login), same window as signup.
     private static final Duration MFA_OTP_TTL = Duration.ofMinutes(5);
+    private static final String MFA_PASSWORD = "passwordFingerprint";
+    // Lifetime of the internal token for notification's /internal/send. Internal
+    // service tokens live 5 minutes; notification caps the lifetime it accepts.
+    private static final int OTP_SEND_TOKEN_TTL_MINUTES = 5;
 
     // ==================================================================================
     // 1. LOGIN FLOW
     // ==================================================================================
     public Map<String, Object> verify(UserCredentialDTO request) {
+        return login(request, Map.of()).response();
+    }
+
+    /** @param sessionClaims extra claims for the access token */
+    public LoginResult login(UserCredentialDTO request, Map<String, ?> sessionClaims) {
         Map<String, Object> response = new HashMap<>();
         log.info("Login attempt for user: {}", request.getUsername());
 
@@ -100,6 +109,7 @@ public class UserService {
                     new UsernamePasswordAuthenticationToken(request.getUsername(), request.getPassword()));
 
             UserPrincipal userPrincipal = (UserPrincipal) authentication.getPrincipal();
+            String passwordFingerprint = LoginResult.fingerprint(userPrincipal.getPassword());
 
             if (!userPrincipal.isEnabled()) {
                 throw new UserMessageException("Account is disabled. Please contact support.");
@@ -108,44 +118,46 @@ public class UserService {
             resetFailedLoginAttempts(userPrincipal.getUser());
 
             if (Boolean.TRUE.equals(userPrincipal.getUser().getMfaEnabled())) {
-                return challengeMfa(userPrincipal.getUser());
+                return LoginResult.incomplete(challengeMfa(userPrincipal.getUser(), passwordFingerprint));
             }
 
             List<String> roles = userPrincipal.getAuthorities().stream()
                     .map(GrantedAuthority::getAuthority)
                     .collect(Collectors.toList());
-            return buildSuccessfulLoginResponse(userPrincipal.getUser(), roles);
+            return new LoginResult(buildSuccessfulLoginResponse(userPrincipal.getUser(), roles, sessionClaims),
+                    userPrincipal.getUser().getUserId(), passwordFingerprint);
 
         } catch (LockedException e) {
             log.warn("Login blocked: account locked for {}", request.getUsername());
             response.put("message", "Account temporarily locked due to repeated failed login attempts. Try again later.");
             response.put("statusCode", 423);
-            return response;
+            return LoginResult.incomplete(response);
         } catch (BadCredentialsException e) {
             log.warn("Login failed: Bad credentials for {}", request.getUsername());
             recordFailedLoginAttempt(request.getUsername());
             response.put("message", "Invalid username or password");
             response.put("statusCode", 401);
-            return response;
+            return LoginResult.incomplete(response);
         } catch (UserMessageException e) {
             // Without this, both this (disabled account) and the MFA OTP
             // delivery-failure check in challengeMfa() fell through to the
             // generic catch below and lost their specific message.
             response.put("message", e.getUserMessage());
             response.put("statusCode", 400);
-            return response;
+            return LoginResult.incomplete(response);
         } catch (Exception e) {
             log.error("Login unexpected error", e);
             response.put("message", "Internal Server Error");
             response.put("statusCode", 500);
-            return response;
+            return LoginResult.incomplete(response);
         }
     }
 
-    private Map<String, Object> buildSuccessfulLoginResponse(User user, List<String> roles) {
+    private Map<String, Object> buildSuccessfulLoginResponse(User user, List<String> roles,
+                                                             Map<String, ?> sessionClaims) {
         Map<String, Object> response = new HashMap<>();
 
-        UserLoginDataDTO userLoginData = JwtTokenProvider.generateToken(new UserPrincipal(user), roles);
+        UserLoginDataDTO userLoginData = JwtTokenProvider.generateToken(new UserPrincipal(user), roles, sessionClaims);
         userLoginData.setUser(user);
         userLoginDataService.addUserAsyncLoginData(userLoginData);
 
@@ -165,11 +177,11 @@ public class UserService {
      * tells AuthenticationController.login() not to issue a refresh cookie
      * yet; the client must complete verifyMfa() first.
      */
-    private Map<String, Object> challengeMfa(User user) {
+    private Map<String, Object> challengeMfa(User user, String passwordFingerprint) {
         String identifier = (user.getEmail() != null && !user.getEmail().isBlank()) ? user.getEmail() : user.getUsername();
         String otp = otpStore.generateCode();
         otpStore.saveNew(OtpStore.PURPOSE_LOGIN_MFA, identifier, otp,
-                Map.of("userId", user.getUserId().toString()), MFA_OTP_TTL);
+                Map.of("userId", user.getUserId().toString(), MFA_PASSWORD, passwordFingerprint), MFA_OTP_TTL);
 
         String channel = identifier.contains("@") ? "EMAIL" : "SMS";
         boolean delivered = sendOtpInternalJwt(user.getUserId().toString(), channel, identifier, otp, "Your login verification code");
@@ -187,6 +199,11 @@ public class UserService {
     }
 
     public Map<String, Object> verifyMfa(MfaVerifyRequest request) {
+        return completeMfaLogin(request, Map.of()).response();
+    }
+
+    /** @param sessionClaims extra claims for the access token */
+    public LoginResult completeMfaLogin(MfaVerifyRequest request, Map<String, ?> sessionClaims) {
         Map<String, Object> resp = new HashMap<>();
         String identifier = request.getIdentifier().trim();
 
@@ -197,27 +214,29 @@ public class UserService {
         if (attemptsSoFar >= maxOtpAttempts) {
             resp.put("statusCode", 429);
             resp.put("message", "Too many incorrect attempts. Please log in again.");
-            return resp;
+            return LoginResult.incomplete(resp);
         }
 
         if (!otpStore.verify(OtpStore.PURPOSE_LOGIN_MFA, identifier, request.getOtp())) {
             otpStore.incrementAttempts(OtpStore.PURPOSE_LOGIN_MFA, identifier);
             resp.put("statusCode", 400);
             resp.put("message", "Invalid or expired code.");
-            return resp;
+            return LoginResult.incomplete(resp);
         }
 
         Optional<User> userOpt = userRepository.findByUsernameOrEmail(identifier);
         if (userOpt.isEmpty()) {
             resp.put("statusCode", 400);
             resp.put("message", "Invalid or expired code.");
-            return resp;
+            return LoginResult.incomplete(resp);
         }
         User user = userOpt.get();
         otpStore.delete(OtpStore.PURPOSE_LOGIN_MFA, identifier);
 
         List<String> roles = user.getRoles().stream().map(Role::getName).collect(Collectors.toList());
-        return buildSuccessfulLoginResponse(user, roles);
+        String passwordFingerprint = otpRecord == null ? null : (String) otpRecord.get(MFA_PASSWORD);
+        return new LoginResult(buildSuccessfulLoginResponse(user, roles, sessionClaims), user.getUserId(),
+                passwordFingerprint);
     }
 
     public Map<String, Object> enableMfa(UUID userId) {
@@ -766,7 +785,7 @@ public class UserService {
 
     private boolean sendOtpInternalJwt(String prospectId, String channel, String identifier, String otp, String emailSubject) {
         try {
-            String token = JwtTokenProvider.issueInternalToken("auth-service", prospectId, 10);
+            String token = JwtTokenProvider.issueInternalToken("auth-service", prospectId, OTP_SEND_TOKEN_TTL_MINUTES);
             String bearer = "Bearer " + token;
 
             Map<String, Object> payloadData = new HashMap<>();
